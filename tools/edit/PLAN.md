@@ -124,3 +124,13 @@ Text ids are (0,0,0,i); image (0,y,x,0); reference k has t = 10·(k+1) (check _p
   layer32: attention as ncnn's MultiHeadAttention or written out with matmul/softmax; fp16 or
   fp32 weights), keeping the first that is right on all. Workflow: jobs=vae re-exports only the
   VAE and checks the dress case with artifacts_run's other pieces.
+- Run #8 and a local reproduction (small random VAE of the real shape, 512 px photos) found the
+  real cause, and it was the Python runner, not the model: Pieces.run did
+  `ncnn.Mat(np.ascontiguousarray(a)).clone()`. For a transposed (non-contiguous) array, such as a
+  photo turned HWC -> CHW, ascontiguousarray makes a temporary copy that is freed before clone()
+  reads it: garbage or NaN, depending on the run. Noise and latents are contiguous, so only
+  reference photos were hit. Fixed by keeping the array alive across the clone. The encoder
+  itself matches PyTorch on photos (ncnn's MultiHeadAttention is fine); the export variants were
+  removed again, the photo check stays. Flat pictures only have to stay finite (their group
+  norms divide by a zero variance, so PyTorch and ncnn differ by rounding). The phone's C++ never
+  had this bug.

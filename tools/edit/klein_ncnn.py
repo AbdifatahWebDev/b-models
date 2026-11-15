@@ -98,8 +98,12 @@ class Pieces:
         ex = net.create_extractor()
         for name, a in zip(net.input_names(), inputs):
             # clone(): ncnn.Mat(array) shares numpy's memory, which is neither kept alive nor aligned
-            # for ncnn's SIMD (in-place layers crashed on it at some sizes).
-            ex.input(name, self.ncnn.Mat(np.ascontiguousarray(a, dtype=np.float32)).clone())
+            # for ncnn's SIMD (in-place layers crashed on it at some sizes). The array must outlive
+            # the clone: ascontiguousarray makes a temporary copy of a transposed or non-float32
+            # array, and cloning from it after it was freed gave garbage and NaN (run #6's dress).
+            array = np.ascontiguousarray(a, dtype=np.float32)
+            ex.input(name, self.ncnn.Mat(array).clone())
+            del array
         r, m = ex.extract(sorted(net.output_names())[0])
         assert r == 0
         return np.array(m)
