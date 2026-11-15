@@ -326,12 +326,33 @@ def export_transformer(tr, nt, a, work, singles_per_piece):
 
 # ---------------------------------------------------------------- VAE (AutoencoderKLFlux2)
 
-class VaeEncode(nn.Module):
-    """RGB in [-1, 1] [1, 3, H, W] -> the latent mean [1, C, H/8, W/8] (the pipeline's "argmax")."""
+class PlainAttention(nn.Module):
+    """The VAE's mid-block attention (one head, residual) from matmul and softmax, in place of
+    ncnn's MultiHeadAttention layer, which gave NaN on a real photo (PLAN.md, run #6)."""
 
-    def __init__(self, vae):
+    def __init__(self, a):
+        super().__init__()
+        assert a.heads == 1 and a.residual_connection and a.rescale_output_factor == 1.0
+        self.norm, self.q, self.k, self.v, self.out = a.group_norm, a.to_q, a.to_k, a.to_v, a.to_out[0]
+        self.scale = a.to_q.out_features ** -0.5
+
+    def forward(self, x, **_):
+        y = self.norm(x).flatten(2).transpose(1, 2)  # [1, N, C]
+        p = torch.softmax(torch.matmul(self.q(y) * self.scale, self.k(y).transpose(1, 2)), dim=-1)
+        o = self.out(torch.matmul(p, self.v(y)))
+        return o.transpose(1, 2).reshape_as(x) + x
+
+
+class VaeEncode(nn.Module):
+    """RGB in [-1, 1] [1, 3, H, W] -> the latent mean [1, C, H/8, W/8] (the pipeline's "argmax").
+    plain: the attention written out (PlainAttention)."""
+
+    def __init__(self, vae, plain=False):
         super().__init__()
         self.encoder, self.quant, self.c = vae.encoder, vae.quant_conv, vae.config.latent_channels
+        if plain:
+            self.encoder = copy.deepcopy(vae.encoder)
+            self.encoder.mid_block.attentions = nn.ModuleList(PlainAttention(a) for a in self.encoder.mid_block.attentions)
 
     def forward(self, x):
         z = self.encoder(x)
@@ -368,9 +389,6 @@ def export_vae(vae, a, work):
     c = cfg.latent_channels
     f = 2 ** (len(cfg.block_out_channels) - 1)
     s1, s2, s3 = (2, 3, 4) if a.random else (8, 12, 16)  # latent sides: traced, traced, checked
-    pnnx_export(VaeEncode(vae), (torch.randn(1, 3, s1 * f, s1 * f),), (torch.randn(1, 3, s2 * f, s3 * f),),
-                os.path.join(a.out, 'klein-enc'), work, fp16=not a.random)
-    print('exported klein-enc', flush=True)
     pnnx_export(VaeDecode(vae), (torch.randn(1, c, s1, s1),), (torch.randn(1, c, s2, s3),),
                 os.path.join(a.out, 'klein-dec'), work, fp16=not a.random)
     print('exported klein-dec', flush=True)
@@ -378,19 +396,61 @@ def export_vae(vae, a, work):
     meta = {'vae_channels': c, 'vae_scale': f, 'bn_mean': vae.bn.running_mean.tolist(), 'bn_std': std.tolist()}
     with open(os.path.join(a.out, 'meta-vae.json'), 'w') as fh:
         json.dump(meta, fh)
+
+    # Pictures the encoder must get right: a random one at an untraced size, flat white, black and
+    # grey, and the photos given (scaled as the phone will, to about 512 x 512 with sides of 16s).
+    torch.manual_seed(5)
+    side = 4 * f if a.random else 512
+    tests = [('random', torch.rand(1, 3, s3 * f, s2 * f) * 2 - 1)]
+    tests += [(n, torch.full((1, 3, side, side), v)) for n, v in (('white', 1.0), ('black', -1.0), ('grey', 0.0))]
+    if a.photos:
+        from PIL import Image
+        for name in sorted(os.listdir(a.photos)):
+            if name.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')):
+                im = Image.open(os.path.join(a.photos, name)).convert('RGB')
+                k = (side * side / (im.width * im.height)) ** 0.5
+                m = 2 * f
+                im = im.resize((max(m, round(im.width * k / m) * m), max(m, round(im.height * k / m) * m)), Image.LANCZOS)
+                tests.append((name, torch.from_numpy(np.asarray(im, np.float32).transpose(2, 0, 1) / 127.5 - 1)[None]))
+    reference = VaeEncode(vae)
+
+    def encoder_ok(label):
+        p = klein_ncnn.Pieces(a.out)
+        net = p.net('klein-enc')
+        ok = True
+        for name, x in tests:
+            z = reference(x)[0].numpy()
+            g = p.run(net, [x[0].numpy()])
+            bad = int((~np.isfinite(g)).sum())
+            err = float(np.abs(g - z).max() / (np.abs(z).max() + 1e-9)) if g.shape == z.shape and not bad else float('inf')
+            print(f'encoder ({label}) on {name} {x.shape[3]}x{x.shape[2]}: relative difference {err:.4f}, not finite {bad}, '
+                  f'PyTorch range {np.abs(z).max():.1f}', flush=True)
+            ok = ok and err <= 0.05
+        return ok
+
+    # The first way of exporting the encoder that gets every test picture right is kept.
+    chosen = None
+    for variant in a.enc_variants.split(','):
+        plain, fp16 = variant.startswith('plain'), variant.endswith('16') and not a.random
+        pnnx_export(VaeEncode(vae, plain), (torch.randn(1, 3, s1 * f, s1 * f),), (torch.randn(1, 3, s2 * f, s3 * f),),
+                    os.path.join(a.out, 'klein-enc'), work, fp16=fp16)
+        print(f'exported klein-enc ({variant})', flush=True)
+        if not a.check or encoder_ok(variant):
+            chosen = variant
+            break
+    if chosen is None:
+        raise SystemExit('no way of exporting the VAE encoder matches PyTorch')
+    print(f'encoder kept: {chosen}')
     if a.check:
         torch.manual_seed(5)
-        x = torch.rand(1, 3, s3 * f, s2 * f) * 2 - 1
-        z = VaeEncode(vae)(x)
+        z = torch.randn(1, c, s3, s2)
         y = VaeDecode(vae)(z)
         p = klein_ncnn.Pieces(a.out)
-        gz = p.run(p.net('klein-enc'), [x[0].numpy()])
         gy = p.run(p.net('klein-dec'), [z[0].numpy()])
-        ez = float(np.abs(gz - z[0].numpy()).max() / (np.abs(z[0].numpy()).max() + 1e-9))
-        ey = float(np.abs(gy - y[0].numpy()).max())
-        print(f'vae check at {s3 * f}x{s2 * f}: encoder relative difference {ez:.4f}, decoder max difference {ey:.4f} (pixels in [-1, 1])')
-        if gz.shape != z[0].shape or gy.shape != y[0].shape or ez > 0.05 or ey > 0.05:
-            raise SystemExit('the VAE does not match PyTorch')
+        ey = float(np.abs(gy - y[0].numpy()).max()) if gy.shape == y[0].shape else float('inf')
+        print(f'vae check: decoder max difference {ey:.4f} (pixels in [-1, 1])')
+        if ey > 0.05:
+            raise SystemExit('the VAE decoder does not match PyTorch')
     return meta
 
 
@@ -431,6 +491,9 @@ def main():
     ap.add_argument('--bits', type=int, default=8)
     ap.add_argument('--block', type=int, default=64)
     ap.add_argument('--check', action='store_true', help='run the pieces against PyTorch')
+    ap.add_argument('--photos', help='a folder of photos the VAE encoder is checked on (with --check)')
+    ap.add_argument('--enc-variants', default='layer16,plain16,plain32,layer32',
+                    help="ways to export the VAE encoder, tried in order: attention as ncnn's layer or plain, weights fp16 or fp32")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     work = tempfile.mkdtemp(prefix='klein-')

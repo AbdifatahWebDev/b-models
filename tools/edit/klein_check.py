@@ -24,6 +24,8 @@ CASES = [
     ('dress', 'Dress the woman in image 1 in the yellow floral dress from image 2. Keep her face, pose and the background.',
      ['person_2', 'dress']),
 ]
+if os.environ.get('KLEIN_CASES'):
+    CASES = [c for c in CASES if c[0] in os.environ['KLEIN_CASES'].split(',')]
 AREA = 512 * 512
 STEPS = 4
 SEED = 42

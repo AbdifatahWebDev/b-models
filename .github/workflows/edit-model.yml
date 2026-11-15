@@ -23,10 +23,10 @@ on:
       jobs:
         description: Which parts to build
         type: choice
-        options: ["all", "text", "image", "check"]
+        options: ["all", "text", "image", "vae", "check"]
         default: "all"
       artifacts_run:
-        description: "For 'check' alone: the run id whose text and image artifacts to use"
+        description: "For 'check' or 'vae': the run id whose text and image artifacts to use (kept 3 days)"
         required: false
         default: ""
 
@@ -107,11 +107,13 @@ jobs:
 
   image:
     name: Transformer
-    if: inputs.jobs == 'all' || inputs.jobs == 'image'
+    # 'vae' exports only the VAE again; the check then uses it over artifacts_run's other pieces.
+    if: inputs.jobs == 'all' || inputs.jobs == 'image' || inputs.jobs == 'vae'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -139,9 +141,14 @@ jobs:
           set -o pipefail
           mkdir -p results
           bash -c "$MONITOR" &
+          # The encoder is checked on real photos too (it gave NaN on one that random pictures did not).
+          gh release download create-test -R "$GITHUB_REPOSITORY" -p "create-test-outputs.zip" -D zip
+          mkdir -p photos && unzip -q -j zip/create-test-outputs.zip "sana-1.6b/inputs/*" -d photos && ls photos
+          PHOTOS="$PWD/photos"
           cd bm/tools/edit
-          python3 klein_export.py --stage vae --repo "$REPO" --out "$DIST" --check 2>&1 \
+          python3 klein_export.py --stage vae --repo "$REPO" --out "$DIST" --check --photos "$PHOTOS" 2>&1 \
             | grep --line-buffered -v -i "warn\|^\s*$\|^ \|pnnx\|=\|#\|│\|─\|┌\|└\|├" | tee ../../../results/log-vae.txt
+          if [ "${{ inputs.jobs }}" = "vae" ]; then ls -la "$DIST"; exit 0; fi
           nice -n 10 /usr/bin/time -v -o ../../../results/time-image.txt python3 klein_export.py --stage image --repo "$REPO" \
             --out "$DIST" --check \
             --quantizer ../../../ncnn-build/tools/quantize/ncnnllm2int --bits "${{ inputs.bits }}" --block "${{ inputs.block }}" \
@@ -151,7 +158,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: image
+          name: ${{ inputs.jobs == 'vae' && 'vae' || 'image' }}
           path: /mnt/dist
           retention-days: 3
       - uses: actions/upload-artifact@v4
@@ -164,7 +171,7 @@ jobs:
     name: Pictures against PyTorch
     needs: [text, image]
     # Runs after both, or alone on an earlier run's artifacts.
-    if: always() && (inputs.jobs == 'check' || (needs.text.result == 'success' && needs.image.result == 'success'))
+    if: always() && (inputs.jobs == 'check' || (inputs.jobs == 'vae' && needs.image.result == 'success') || (needs.text.result == 'success' && needs.image.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 300
     permissions:
@@ -173,6 +180,8 @@ jobs:
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       GH_TOKEN: ${{ github.token }}
+      # After a VAE-only export only the edit with photos is compared (the picture from words passed).
+      KLEIN_CASES: ${{ inputs.jobs == 'vae' && 'dress' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -196,6 +205,12 @@ jobs:
           merge-multiple: true
           run-id: ${{ inputs.artifacts_run || github.run_id }}
           github-token: ${{ github.token }}
+      - name: This run's VAE over them
+        if: inputs.jobs == 'vae'
+        uses: actions/download-artifact@v4
+        with:
+          name: vae
+          path: /mnt/dist
       - name: Test pictures
         run: |
           ls -la /mnt/dist

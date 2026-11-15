@@ -115,3 +115,12 @@ Text ids are (0,0,0,i); image (0,y,x,0); reference k has t = 10·(k+1) (check _p
   pictures to the `edit-check` release (artifacts cannot be downloaded from the session).
 - The session's container can be rebuilt with older packages: the tiny self-test needs the
   workflow's versions (pnnx 20261020, ncnn 1.0.20261020, diffusers 0.42.1) or the text check fails.
+- Run #6 (trace): fox 27.8 dB, every call within 0.977-0.992 of PyTorch, 129 s on a quiet
+  runner, 3.9 GB; pictures are the same to the eye. Dress: the 512x512 dress photo's tokens are
+  NaN straight out of klein-enc (the 448x592 person photo's are fine), so the encoder is at
+  fault, not the transformer. Random test pictures never showed it.
+- klein_export.py --stage vae now checks the encoder on flat white/black/grey and on real photos
+  (--photos), and tries ways of exporting it in turn (--enc-variants layer16,plain16,plain32,
+  layer32: attention as ncnn's MultiHeadAttention or written out with matmul/softmax; fp16 or
+  fp32 weights), keeping the first that is right on all. Workflow: jobs=vae re-exports only the
+  VAE and checks the dress case with artifacts_run's other pieces.
