@@ -182,6 +182,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       # After a VAE-only export only the edit with photos is compared (the picture from words passed).
       KLEIN_CASES: ${{ inputs.jobs == 'vae' && 'dress' || '' }}
+      # Bump the number when klein_check.py's cases, sizes, seed or saved files change.
+      REFERENCE_ZIP: reference-v2.zip
     steps:
       - uses: actions/checkout@v4
         with:
@@ -222,9 +224,22 @@ jobs:
           set -o pipefail
           mkdir -p results
           bash -c "$MONITOR" &
+          # PyTorch's pictures and traces are the same every time: keep them in a release and only
+          # make what is missing (the fp32 pipeline needs 16 GB and has lost a runner to swapping).
+          if gh release download edit-reference -R "$GITHUB_REPOSITORY" -p "$REFERENCE_ZIP" -D /mnt/tmp; then
+            unzip -q -o "/mnt/tmp/$REFERENCE_ZIP" -d /mnt/work && ls /mnt/work
+          fi
+          before=$(ls /mnt/work | wc -l)
           nice -n 10 python3 bm/tools/edit/klein_check.py reference "$REPO" /mnt/work inputs 2>&1 \
             | grep --line-buffered -v -i "warn" | tee results/log-reference.txt
           sudo rm -rf /mnt/hf || true
+          if [ "$(ls /mnt/work | wc -l)" != "$before" ]; then
+            (cd /mnt/work && zip -q -r "/mnt/tmp/new-$REFERENCE_ZIP" .) && mv "/mnt/tmp/new-$REFERENCE_ZIP" "/mnt/tmp/$REFERENCE_ZIP"
+            gh release view edit-reference -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || gh release create edit-reference -R "$GITHUB_REPOSITORY" \
+              --prerelease --target "$GITHUB_SHA" --title "Edit model: PyTorch reference" \
+              --notes "FLUX.2 klein's own pictures and model-call traces for the edit model check. Not a model release."
+            gh release upload edit-reference -R "$GITHUB_REPOSITORY" "/mnt/tmp/$REFERENCE_ZIP" --clobber
+          fi
       - name: The pieces on the same prompts and noise
         timeout-minutes: 180
         run: |

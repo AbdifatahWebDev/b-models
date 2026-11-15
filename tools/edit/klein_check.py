@@ -51,10 +51,19 @@ def reference(repo, work, inputs):
     import klein_export
     os.makedirs(work, exist_ok=True)
     torch.set_grad_enabled(False)
+    # Cases already in WORK (an earlier run's, kept in the edit-reference release) are not made again:
+    # the fp32 pipeline fills a 16 GB runner and has lost one to swapping.
+    tp = os.path.join(work, 'times-reference.json')
+    times = json.load(open(tp)) if os.path.exists(tp) else {}
+    todo = [c for c in CASES if c[0] not in times or not all(
+        os.path.exists(os.path.join(work, f'{c[0]}-{n}')) for n in ('emb.npy', 'ids.json', 'noise.npy', 'trace.npz', 'reference.png'))]
+    print('kept from before:', [c[0] for c in CASES if c not in todo], '; to make:', [c[0] for c in todo], flush=True)
+    if not todo:
+        return
     tok = AutoTokenizer.from_pretrained(repo, subfolder='tokenizer')
     enc = AutoModel.from_pretrained(repo, subfolder='text_encoder', torch_dtype=torch.bfloat16).eval()
     embeds = {}
-    for key, prompt, _ in CASES:
+    for key, prompt, _ in todo:
         emb, ids, real = klein_export.reference(enc, tok, prompt, TOKENS)
         embeds[key] = emb
         np.save(os.path.join(work, f'{key}-emb.npy'), emb)
@@ -65,8 +74,7 @@ def reference(repo, work, inputs):
 
     pipe = Flux2KleinPipeline.from_pretrained(repo, text_encoder=None, tokenizer=None, torch_dtype=torch.float32)
     pipe.set_progress_bar_config(disable=True)
-    times = {}
-    for key, _, srcs in CASES:
+    for key, _, srcs in todo:
         imgs = [fit(Image.open(os.path.join(inputs, s + '.png'))) for s in srcs]
         for s, im in zip(srcs, imgs):
             im.save(os.path.join(work, f'{key}-in-{s}.png'))
@@ -92,7 +100,7 @@ def reference(repo, work, inputs):
         np.savez(os.path.join(work, f'{key}-trace.npz'), **calls)
         img.save(os.path.join(work, f'{key}-reference.png'))
         print(f'{key}: PyTorch {times[key]} s, peak {peak_gb():.1f} GB', flush=True)
-    json.dump(times, open(os.path.join(work, 'times-reference.json'), 'w'))
+        json.dump(times, open(tp, 'w'))  # after every case, so a lost runner keeps what was made
 
 
 def pieces(dist, work, out):
