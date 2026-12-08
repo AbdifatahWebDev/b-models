@@ -45,14 +45,13 @@ def peak_gb():
 
 def reference(repo, work, inputs):
     import torch
-    from diffusers import Flux2KleinPipeline
+    from diffusers import Flux2KleinPipeline, Flux2Transformer2DModel
     from transformers import AutoModel, AutoTokenizer
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import klein_export
     os.makedirs(work, exist_ok=True)
     torch.set_grad_enabled(False)
-    # Cases already in WORK (an earlier run's, kept in the edit-reference release) are not made again:
-    # the fp32 pipeline fills a 16 GB runner and has lost one to swapping.
+    # Cases already in WORK (an earlier run's, kept in the edit-reference release) are not made again.
     tp = os.path.join(work, 'times-reference.json')
     times = json.load(open(tp)) if os.path.exists(tp) else {}
     todo = [c for c in CASES if c[0] not in times or not all(
@@ -72,7 +71,26 @@ def reference(repo, work, inputs):
     del enc
     gc.collect()
 
-    pipe = Flux2KleinPipeline.from_pretrained(repo, text_encoder=None, tokenizer=None, torch_dtype=torch.float32)
+    # The transformer's weights stay bf16 (as stored, 8 GB instead of 16) and each layer is cast up to fp32 only
+    # while it runs, so every sum is still fp32 and the numbers match a full fp32 load exactly. The fp32 load
+    # swapped a 16 GB runner until it was lost (runs #10 and #11).
+    tr = Flux2Transformer2DModel.from_pretrained(repo, subfolder='transformer', torch_dtype=torch.bfloat16).eval()
+    tr.enable_layerwise_casting(storage_dtype=torch.bfloat16, compute_dtype=torch.float32)
+    hooked = 0
+    for m in tr.modules():
+        reg = getattr(m, '_diffusers_hook', None)
+        if reg is not None and reg.get_hook('layerwise_casting') is not None:
+            hooked += 1
+            continue
+        for n, w in m.named_parameters(recurse=False):  # the skipped layers (norms, position embeddings): fp32
+            w.data = w.data.float()
+        for n, b in list(m.named_buffers(recurse=False)):
+            if b is not None and b.is_floating_point():
+                m._buffers[n] = b.float()
+    assert tr.dtype == torch.float32, tr.dtype
+    print(f'transformer: {hooked} layers kept bf16 and cast up while they run; peak {peak_gb():.1f} GB', flush=True)
+    pipe = Flux2KleinPipeline.from_pretrained(repo, transformer=tr, text_encoder=None, tokenizer=None, torch_dtype=torch.float32)
+    assert pipe.vae.dtype == torch.float32
     pipe.set_progress_bar_config(disable=True)
     for key, _, srcs in todo:
         imgs = [fit(Image.open(os.path.join(inputs, s + '.png'))) for s in srcs]

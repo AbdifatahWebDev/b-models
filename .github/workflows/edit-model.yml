@@ -224,22 +224,25 @@ jobs:
           set -o pipefail
           mkdir -p results
           bash -c "$MONITOR" &
-          # PyTorch's pictures and traces are the same every time: keep them in a release and only
-          # make what is missing (the fp32 pipeline needs 16 GB and has lost a runner to swapping).
+          # PyTorch's pictures and traces are the same every time: keep them in a release and only make
+          # what is missing, one case per process, saving each case as soon as it is made.
           if gh release download edit-reference -R "$GITHUB_REPOSITORY" -p "$REFERENCE_ZIP" -D /mnt/tmp; then
             unzip -q -o "/mnt/tmp/$REFERENCE_ZIP" -d /mnt/work && ls /mnt/work
           fi
-          before=$(ls /mnt/work | wc -l)
-          nice -n 10 python3 bm/tools/edit/klein_check.py reference "$REPO" /mnt/work inputs 2>&1 \
-            | grep --line-buffered -v -i "warn" | tee results/log-reference.txt
+          for case in $(echo "${KLEIN_CASES:-fox,dress}" | tr ',' ' '); do
+            before=$(ls /mnt/work | wc -l)
+            KLEIN_CASES=$case nice -n 10 python3 bm/tools/edit/klein_check.py reference "$REPO" /mnt/work inputs 2>&1 \
+              | grep --line-buffered -v -i "warn" | tee -a results/log-reference.txt
+            if [ "$(ls /mnt/work | wc -l)" != "$before" ]; then
+              rm -f "/mnt/tmp/$REFERENCE_ZIP"
+              (cd /mnt/work && zip -q -r "/mnt/tmp/$REFERENCE_ZIP" .)
+              gh release view edit-reference -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || gh release create edit-reference -R "$GITHUB_REPOSITORY" \
+                --prerelease --target "$GITHUB_SHA" --title "Edit model: PyTorch reference" \
+                --notes "FLUX.2 klein's own pictures and model-call traces for the edit model check. Not a model release."
+              gh release upload edit-reference -R "$GITHUB_REPOSITORY" "/mnt/tmp/$REFERENCE_ZIP" --clobber
+            fi
+          done
           sudo rm -rf /mnt/hf || true
-          if [ "$(ls /mnt/work | wc -l)" != "$before" ]; then
-            (cd /mnt/work && zip -q -r "/mnt/tmp/new-$REFERENCE_ZIP" .) && mv "/mnt/tmp/new-$REFERENCE_ZIP" "/mnt/tmp/$REFERENCE_ZIP"
-            gh release view edit-reference -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 || gh release create edit-reference -R "$GITHUB_REPOSITORY" \
-              --prerelease --target "$GITHUB_SHA" --title "Edit model: PyTorch reference" \
-              --notes "FLUX.2 klein's own pictures and model-call traces for the edit model check. Not a model release."
-            gh release upload edit-reference -R "$GITHUB_REPOSITORY" "/mnt/tmp/$REFERENCE_ZIP" --clobber
-          fi
       - name: The pieces on the same prompts and noise
         timeout-minutes: 180
         run: |

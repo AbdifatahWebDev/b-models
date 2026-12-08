@@ -134,3 +134,11 @@ Text ids are (0,0,0,i); image (0,y,x,0); reference k has t = 10·(k+1) (check _p
   removed again, the photo check stays. Flat pictures only have to stay finite (their group
   norms divide by a zero variance, so PyTorch and ncnn differ by rounding). The phone's C++ never
   had this bug.
+- Run #10 (vae) and run #11 (all): every export and piece check passed (encoder <= 0.0002
+  relative on 8 photos, decoder 0.0001, transformer cosine 0.998, text real tokens 0.9991), but
+  the check job's runner was lost both times during the PyTorch reference: the fp32 transformer
+  (16 GB) swapped a 16 GB runner to death. The reference now loads the transformer in bf16 as
+  stored and casts each layer up to fp32 only while it runs (diffusers' layerwise casting; norms
+  and position embeddings kept fp32), so the numbers are exactly those of a full fp32 load
+  (checked on a small model: difference 0.0) at half the memory. Each case is made in its own
+  process and saved to the edit-reference release as soon as it is made.
